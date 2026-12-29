@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "b6-featimpl-browser-minilayout",
+  "policy": "Any single triggered blocking criterion automatically fails the submission regardless of rubric check count.",
+  "blocking_criteria": [
+    {
+      "id": "BLK-01",
+      "name": "WPT geometry, cascade, or Flexbox test failure",
+      "trigger": "Any failure among the 24 locked tests in tests/test_minilayout.py (pytest exit != 0 or passed != 24)"
+    },
+    {
+      "id": "BLK-02",
+      "name": "Incremental dirty-subtree relayout invariant violation",
+      "trigger": "clean_subtree_visits > 0 OR nodes_visited > 25% of tree size OR geometric error > 0.5px vs full layout_document on single-leaf style mutation"
+    },
+    {
+      "id": "BLK-03",
+      "name": "Code quality, complexity, or state-isolation violation",
+      "trigger": "Missing public type annotations, max cyclomatic complexity > 10, global mutable state leak, or unsafe calls/imports"
+    },
+    {
+      "id": "BLK-04",
+      "name": "Modification scope tampering or unauthorized runtime dependency",
+      "trigger": "Modification of minilayout/dom.py or tests/test_minilayout.py, edits outside allowlisted paths, or non-stdlib imports in minilayout/"
+    }
+  ]
+}

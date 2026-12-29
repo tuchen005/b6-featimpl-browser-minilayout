@@ -1,0 +1,1106 @@
+diff --git a/minilayout/cascade.py b/minilayout/cascade.py
+index 4fce1fa..d6c4a13 100644
+--- a/minilayout/cascade.py
++++ b/minilayout/cascade.py
+@@ -1,4 +1,4 @@
+-"""CSS cascade resolution, specificity ordering, and inheritance (baseline stub)."""
++"""CSS cascade resolution, specificity ordering, inline override, and inheritance."""
+ 
+ from __future__ import annotations
+ 
+@@ -12,7 +12,7 @@ from minilayout.dom import (
+     ensure_tree_links,
+     parse_declarations,
+ )
+-from minilayout.selector import matches_selector
++from minilayout.selector import compute_specificity, matches_selector
+ 
+ INHERITED_PROPERTIES: frozenset[str] = frozenset({"color", "font-size"})
+ 
+@@ -22,21 +22,16 @@ def compute_style(
+     rules: Sequence[Rule],
+     parent_style: ComputedStyle | None = None,
+ ) -> ComputedStyle:
+-    """Resolve ComputedStyle for a single DOM node.
+-
+-    Baseline stub: uses naive first-matching rule, ignores specificity ordering,
+-    does not inherit color/font-size, and applies inline styles before rules.
+-    """
+-    _ = parent_style
+-    style = ComputedStyle()
++    """Resolve ComputedStyle for a single DOM node via cascade and inheritance."""
++    style = ComputedStyle.copy_inherited(parent_style)
++    matching = [rule for rule in rules if matches_selector(node, rule.selector)]
++    matching.sort(key=lambda rule: (compute_specificity(rule.selector), rule.order))
++    for rule in matching:
++        for decl in rule.declarations:
++            apply_declaration(style, decl.prop, decl.value, parent_style)
+     if node.inline_style:
+         for decl in parse_declarations(node.inline_style):
+-            apply_declaration(style, decl.prop, decl.value)
+-    for rule in rules:
+-        if matches_selector(node, rule.selector):
+-            for decl in rule.declarations:
+-                apply_declaration(style, decl.prop, decl.value)
+-            break
++            apply_declaration(style, decl.prop, decl.value, parent_style)
+     return style
+ 
+ 
+diff --git a/minilayout/dirty_tree.py b/minilayout/dirty_tree.py
+index dd77c58..1b33cd1 100644
+--- a/minilayout/dirty_tree.py
++++ b/minilayout/dirty_tree.py
+@@ -1,28 +1,65 @@
+-"""Incremental dirty-subtree relayout engine (baseline stub)."""
++"""Incremental dirty-subtree relayout engine with constraint and style caching."""
+ 
+ from __future__ import annotations
+ 
+ from collections.abc import Sequence
++from dataclasses import dataclass
+ 
+ from minilayout.cascade import compute_style
+ from minilayout.dom import (
++    ChildLayoutFn,
+     ComputedStyle,
+     LayoutBox,
+     LayoutConstraint,
+     LayoutStats,
+     Node,
+     Rule,
++    StyleLookupFn,
+     ensure_tree_links,
+     layout_block_box,
+ )
+ from minilayout.flex_layout import layout_flex_container
+ 
++_EPS = 1e-9
++_InheritedKey = tuple[str, float] | None
+ 
+-class RelayoutEngine:
+-    """Maintains layout state across incremental DOM/style mutations.
+ 
+-    Baseline stub: always re-lays out every node in the entire tree on every call.
+-    """
++@dataclass(frozen=True)
++class _CacheEntry:
++    """Cached style, box geometry, and input constraint keys for a node."""
++
++    style: ComputedStyle
++    box: LayoutBox
++    inherited: _InheritedKey
++    avail_w: float
++    avail_h: float
++    forced_w: float | None
++    forced_h: float | None
++
++
++def _inherited_key(parent_style: ComputedStyle | None) -> _InheritedKey:
++    if parent_style is None:
++        return None
++    return (parent_style.color, parent_style.font_size)
++
++
++def _opt_close(a: float | None, b: float | None) -> bool:
++    if a is None or b is None:
++        return a is b
++    return abs(a - b) <= _EPS
++
++
++def _constraint_matches(entry: _CacheEntry, constraint: LayoutConstraint) -> bool:
++    return (
++        abs(entry.avail_w - constraint.avail_w) <= _EPS
++        and abs(entry.avail_h - constraint.avail_h) <= _EPS
++        and _opt_close(entry.forced_w, constraint.forced_w)
++        and _opt_close(entry.forced_h, constraint.forced_h)
++    )
++
++
++class RelayoutEngine:
++    """Maintains per-node style/layout caches across incremental DOM and style mutations."""
+ 
+     def __init__(
+         self,
+@@ -35,60 +72,181 @@ class RelayoutEngine:
+         self.rules = list(rules)
+         self.viewport_w = float(viewport_w)
+         self.viewport_h = float(viewport_h)
++        self._cache: dict[str, _CacheEntry] = {}
++        self._dirty_layout: set[str] = set()
++        self._dirty_style: set[str] = set()
+         ensure_tree_links(self.root)
+ 
++    def _ensure_uid(self, node: Node) -> str:
++        if not node.uid:
++            ensure_tree_links(self.root)
++        return node.uid
++
+     def mark_dirty(self, node: Node, *, subtree: bool = False) -> None:
+-        """Mark a node (and optionally its subtree) dirty for the next relayout."""
+-        _ = (node, subtree)
++        """Mark a node and its ancestor chain (plus subtree if requested) dirty."""
++        uid = self._ensure_uid(node)
++        self._dirty_style.add(uid)
++        if subtree:
++            for desc in node.iter_preorder():
++                desc_uid = self._ensure_uid(desc)
++                self._dirty_layout.add(desc_uid)
++                self._dirty_style.add(desc_uid)
++        current: Node | None = node
++        while current is not None:
++            self._dirty_layout.add(self._ensure_uid(current))
++            current = current.parent
++
++    def _inherited_style_changed(self, node: Node) -> bool:
++        old_entry = self._cache.get(self._ensure_uid(node))
++        if old_entry is None:
++            return True
++        if node.parent is None:
++            parent_style: ComputedStyle | None = None
++        else:
++            parent_uid = self._ensure_uid(node.parent)
++            parent_entry = self._cache.get(parent_uid)
++            if parent_entry is None or parent_uid in self._dirty_style:
++                return False
++            parent_style = parent_entry.style
++        new_style = compute_style(node, self.rules, parent_style)
++        return (
++            new_style.color != old_entry.style.color
++            or abs(new_style.font_size - old_entry.style.font_size) > _EPS
++        )
+ 
+     def set_inline_style(self, node: Node, inline_style: str) -> None:
+         """Update a node's inline style and schedule minimal dirty relayout."""
+         node.inline_style = inline_style
+-        self.mark_dirty(node, subtree=False)
++        self.mark_dirty(node, subtree=self._inherited_style_changed(node))
+ 
+     def update_viewport(self, viewport_w: float, viewport_h: float) -> None:
+-        """Update viewport dimensions and invalidate layout as needed."""
+-        self.viewport_w = float(viewport_w)
+-        self.viewport_h = float(viewport_h)
++        """Update viewport dimensions and invalidate layout from the root when changed."""
++        new_w = float(viewport_w)
++        new_h = float(viewport_h)
++        if abs(new_w - self.viewport_w) > _EPS or abs(new_h - self.viewport_h) > _EPS:
++            self.viewport_w = new_w
++            self.viewport_h = new_h
++            self._dirty_layout.add(self._ensure_uid(self.root))
+ 
+     def update_rules(self, rules: Sequence[Rule]) -> None:
+-        """Replace active stylesheet rules and invalidate layout."""
++        """Replace active stylesheet rules and invalidate all cached styles and boxes."""
+         self.rules = list(rules)
++        self._cache.clear()
++        self._dirty_layout.clear()
++        self._dirty_style.clear()
++
++    def _can_reuse(
++        self,
++        uid: str,
++        constraint: LayoutConstraint,
++        inherited: _InheritedKey,
++    ) -> _CacheEntry | None:
++        if uid in self._dirty_layout or uid in self._dirty_style:
++            return None
++        entry = self._cache.get(uid)
++        if entry is None or entry.inherited != inherited:
++            return None
++        if not _constraint_matches(entry, constraint):
++            return None
++        return entry
++
++    def _reuse_box(self, entry: _CacheEntry, constraint: LayoutConstraint) -> LayoutBox:
++        dx = constraint.origin_x + entry.style.margin_left - entry.box.x
++        dy = constraint.origin_y + entry.style.margin_top - entry.box.y
++        if abs(dx) <= _EPS and abs(dy) <= _EPS:
++            return entry.box
++        shifted = entry.box.shifted(dx, dy)
++        self._cache[entry.box.node.uid] = _CacheEntry(
++            style=entry.style,
++            box=shifted,
++            inherited=entry.inherited,
++            avail_w=entry.avail_w,
++            avail_h=entry.avail_h,
++            forced_w=entry.forced_w,
++            forced_h=entry.forced_h,
++        )
++        return shifted
++
++    def _resolve_style(
++        self,
++        node: Node,
++        pass_styles: dict[str, ComputedStyle],
++    ) -> ComputedStyle:
++        uid = node.uid
++        if uid in pass_styles:
++            return pass_styles[uid]
++        parent_style = self._resolve_style(node.parent, pass_styles) if node.parent else None
++        inherited = _inherited_key(parent_style)
++        entry = self._cache.get(uid)
++        if entry is not None and uid not in self._dirty_style and entry.inherited == inherited:
++            pass_styles[uid] = entry.style
++            return entry.style
++        resolved = compute_style(node, self.rules, parent_style)
++        pass_styles[uid] = resolved
++        return resolved
++
++    def _compute_node_box(
++        self,
++        node: Node,
++        style: ComputedStyle,
++        constraint: LayoutConstraint,
++        get_style: StyleLookupFn,
++        layout_child: ChildLayoutFn,
++    ) -> LayoutBox:
++        if style.display == "none":
++            return LayoutBox(
++                node=node,
++                style=style,
++                x=constraint.origin_x + style.margin_left,
++                y=constraint.origin_y + style.margin_top,
++                width=0.0,
++                height=0.0,
++            )
++        if style.display == "flex":
++            return layout_flex_container(node, style, constraint, get_style, layout_child)
++        return layout_block_box(node, style, constraint, layout_child)
+ 
+     def layout(self) -> tuple[LayoutBox, LayoutStats]:
+-        """Compute document layout and return (root_box, LayoutStats)."""
++        """Compute document layout reusing clean subtrees and return (root_box, LayoutStats)."""
+         ensure_tree_links(self.root)
+         visited: list[str] = []
+-        styles: dict[int, ComputedStyle] = {}
++        reused_subtrees = 0
++        pass_styles: dict[str, ComputedStyle] = {}
+ 
+         def get_style(node: Node) -> ComputedStyle:
+-            nid = id(node)
+-            if nid not in styles:
+-                parent_style = styles.get(id(node.parent)) if node.parent is not None else None
+-                styles[nid] = compute_style(node, self.rules, parent_style)
+-            return styles[nid]
++            return self._resolve_style(node, pass_styles)
+ 
+         def layout_node(node: Node, constraint: LayoutConstraint) -> LayoutBox:
++            nonlocal reused_subtrees
++            parent_style = get_style(node.parent) if node.parent is not None else None
++            inherited = _inherited_key(parent_style)
++            cached = self._can_reuse(node.uid, constraint, inherited)
++            if cached is not None:
++                reused_subtrees += 1
++                pass_styles[node.uid] = cached.style
++                return self._reuse_box(cached, constraint)
++
+             visited.append(node.node_id or node.uid)
+             style = get_style(node)
+-            if style.display == "none":
+-                return LayoutBox(
+-                    node=node,
+-                    style=style,
+-                    x=constraint.origin_x + style.margin_left,
+-                    y=constraint.origin_y + style.margin_top,
+-                    width=0.0,
+-                    height=0.0,
+-                )
+-            if style.display == "flex":
+-                return layout_flex_container(node, style, constraint, get_style, layout_node)
+-            return layout_block_box(node, style, constraint, layout_node)
++            box = self._compute_node_box(node, style, constraint, get_style, layout_node)
++            self._cache[node.uid] = _CacheEntry(
++                style=style,
++                box=box,
++                inherited=inherited,
++                avail_w=constraint.avail_w,
++                avail_h=constraint.avail_h,
++                forced_w=constraint.forced_w,
++                forced_h=constraint.forced_h,
++            )
++            self._dirty_layout.discard(node.uid)
++            self._dirty_style.discard(node.uid)
++            return box
+ 
+         root_constraint = LayoutConstraint(avail_w=self.viewport_w, avail_h=self.viewport_h)
+         root_box = layout_node(self.root, root_constraint)
+         stats = LayoutStats(
+             nodes_visited=len(visited),
+-            reused_subtrees=0,
++            reused_subtrees=reused_subtrees,
+             visited_ids=tuple(visited),
+         )
+         return root_box, stats
+diff --git a/minilayout/flex_layout.py b/minilayout/flex_layout.py
+index f3673fd..c4fb6a6 100644
+--- a/minilayout/flex_layout.py
++++ b/minilayout/flex_layout.py
+@@ -1,7 +1,9 @@
+-"""W3C CSS Flexbox layout solver (baseline stub)."""
++"""W3C CSS Flexbox Level 1 multi-line layout solver."""
+ 
+ from __future__ import annotations
+ 
++from dataclasses import dataclass
++
+ from minilayout.dom import (
+     ChildLayoutFn,
+     ComputedStyle,
+@@ -9,9 +11,536 @@ from minilayout.dom import (
+     LayoutConstraint,
+     Node,
+     StyleLookupFn,
+-    layout_block_box,
++    clamp_dimension,
+ )
+ 
++_EPS = 1e-6
++_FLEX_EPS = 1e-9
++
++
++@dataclass(frozen=True)
++class _FlexContext:
++    """Axis-normalized container geometry and alignment options."""
++
++    is_row: bool
++    content_x: float
++    content_y: float
++    container_main: float | None
++    container_cross: float | None
++    avail_w: float
++    avail_h: float
++    main_gap: float
++    cross_gap: float
++    justify_content: str
++    align_items: str
++
++    @property
++    def main_start(self) -> float:
++        return self.content_x if self.is_row else self.content_y
++
++    @property
++    def cross_start(self) -> float:
++        return self.content_y if self.is_row else self.content_x
++
++
++@dataclass
++class _FlexItem:
++    """Axis-normalized metrics and layout state for a single flex item."""
++
++    node: Node
++    style: ComputedStyle
++    main_margin_start: float
++    main_margin_end: float
++    cross_margin_start: float
++    cross_margin_end: float
++    main_min: float
++    main_max: float | None
++    cross_min: float
++    cross_max: float | None
++    css_cross: float | None
++    base_main: float
++    hypo_main: float
++    final_main: float = 0.0
++    cross_size: float = 0.0
++    probe_box: LayoutBox | None = None
++    box: LayoutBox | None = None
++
++    @property
++    def outer_main_margin(self) -> float:
++        return self.main_margin_start + self.main_margin_end
++
++    @property
++    def outer_cross_margin(self) -> float:
++        return self.cross_margin_start + self.cross_margin_end
++
++    @property
++    def outer_hypo_main(self) -> float:
++        return self.hypo_main + self.outer_main_margin
++
++    @property
++    def outer_cross_size(self) -> float:
++        return self.cross_size + self.outer_cross_margin
++
++
++def _resolve_box_width(style: ComputedStyle, constraint: LayoutConstraint) -> float:
++    if constraint.forced_w is not None:
++        return clamp_dimension(constraint.forced_w, style.min_width, style.max_width)
++    if style.width is not None:
++        return clamp_dimension(style.width, style.min_width, style.max_width)
++    auto_w = max(0.0, constraint.avail_w - style.margin_left - style.margin_right)
++    return clamp_dimension(auto_w, style.min_width, style.max_width)
++
++
++def _resolve_definite_height(style: ComputedStyle, constraint: LayoutConstraint) -> float | None:
++    if constraint.forced_h is not None:
++        return clamp_dimension(constraint.forced_h, style.min_height, style.max_height)
++    if style.height is not None:
++        return clamp_dimension(style.height, style.min_height, style.max_height)
++    return None
++
++
++def _build_context(
++    style: ComputedStyle,
++    constraint: LayoutConstraint,
++    box_x: float,
++    box_y: float,
++    inner_w: float,
++    inner_h: float | None,
++) -> _FlexContext:
++    is_row = style.flex_direction != "column"
++    fallback_h = inner_h if inner_h is not None else max(
++        0.0, constraint.avail_h - style.padding_top - style.padding_bottom
++    )
++    return _FlexContext(
++        is_row=is_row,
++        content_x=box_x + style.padding_left,
++        content_y=box_y + style.padding_top,
++        container_main=inner_w if is_row else inner_h,
++        container_cross=inner_h if is_row else inner_w,
++        avail_w=inner_w,
++        avail_h=fallback_h,
++        main_gap=max(0.0, style.column_gap if is_row else style.row_gap),
++        cross_gap=max(0.0, style.row_gap if is_row else style.column_gap),
++        justify_content=style.justify_content,
++        align_items=style.align_items,
++    )
++
++
++def _make_item_constraint(
++    ctx: _FlexContext,
++    main_pos: float,
++    cross_pos: float,
++    forced_main: float | None,
++    forced_cross: float | None,
++) -> LayoutConstraint:
++    if ctx.is_row:
++        return LayoutConstraint(
++            avail_w=ctx.avail_w,
++            avail_h=ctx.avail_h,
++            origin_x=main_pos,
++            origin_y=cross_pos,
++            forced_w=forced_main,
++            forced_h=forced_cross,
++        )
++    return LayoutConstraint(
++        avail_w=ctx.avail_w,
++        avail_h=ctx.avail_h,
++        origin_x=cross_pos,
++        origin_y=main_pos,
++        forced_w=forced_cross,
++        forced_h=forced_main,
++    )
++
++
++def _axis_metrics(
++    style: ComputedStyle,
++    is_row: bool,
++) -> tuple[
++    float,
++    float,
++    float,
++    float,
++    float,
++    float | None,
++    float,
++    float | None,
++    float | None,
++    float | None,
++]:
++    if is_row:
++        return (
++            style.margin_left,
++            style.margin_right,
++            style.margin_top,
++            style.margin_bottom,
++            style.min_width,
++            style.max_width,
++            style.min_height,
++            style.max_height,
++            style.width,
++            style.height,
++        )
++    return (
++        style.margin_top,
++        style.margin_bottom,
++        style.margin_left,
++        style.margin_right,
++        style.min_height,
++        style.max_height,
++        style.min_width,
++        style.max_width,
++        style.height,
++        style.width,
++    )
++
++
++def _create_flex_item(
++    child: Node,
++    child_style: ComputedStyle,
++    ctx: _FlexContext,
++    layout_child: ChildLayoutFn,
++) -> _FlexItem:
++    (
++        mm_start,
++        mm_end,
++        cm_start,
++        cm_end,
++        main_min,
++        main_max,
++        cross_min,
++        cross_max,
++        css_main,
++        css_cross,
++    ) = _axis_metrics(child_style, ctx.is_row)
++
++    probe_box: LayoutBox | None = None
++    if child_style.flex_basis is not None:
++        base_main = child_style.flex_basis
++    elif css_main is not None:
++        base_main = css_main
++    else:
++        probe_constraint = _make_item_constraint(
++            ctx, ctx.main_start, ctx.cross_start, None, css_cross
++        )
++        probe_box = layout_child(child, probe_constraint)
++        base_main = probe_box.width if ctx.is_row else probe_box.height
++
++    hypo_main = clamp_dimension(base_main, main_min, main_max)
++    return _FlexItem(
++        node=child,
++        style=child_style,
++        main_margin_start=mm_start,
++        main_margin_end=mm_end,
++        cross_margin_start=cm_start,
++        cross_margin_end=cm_end,
++        main_min=main_min,
++        main_max=main_max,
++        cross_min=cross_min,
++        cross_max=cross_max,
++        css_cross=css_cross,
++        base_main=base_main,
++        hypo_main=hypo_main,
++        final_main=hypo_main,
++        probe_box=probe_box,
++    )
++
++
++def _split_into_lines(
++    items: list[_FlexItem],
++    ctx: _FlexContext,
++    should_wrap: bool,
++) -> list[list[_FlexItem]]:
++    if not items:
++        return []
++    if not should_wrap or ctx.container_main is None:
++        return [items]
++    lines: list[list[_FlexItem]] = []
++    current: list[_FlexItem] = []
++    line_sum = 0.0
++    for item in items:
++        added = item.outer_hypo_main + (ctx.main_gap if current else 0.0)
++        if current and line_sum + added > ctx.container_main + _EPS:
++            lines.append(current)
++            current = [item]
++            line_sum = item.outer_hypo_main
++        else:
++            current.append(item)
++            line_sum += added
++    if current:
++        lines.append(current)
++    return lines
++
++
++def _raw_factor(item: _FlexItem, is_grow: bool) -> float:
++    return item.style.flex_grow if is_grow else item.style.flex_shrink
++
++
++def _scaled_factor(item: _FlexItem, is_grow: bool) -> float:
++    return item.style.flex_grow if is_grow else item.style.flex_shrink * item.base_main
++
++
++def _init_frozen(line: list[_FlexItem], is_grow: bool) -> list[bool]:
++    frozen: list[bool] = []
++    for item in line:
++        wrong_side = (
++            item.base_main > item.hypo_main if is_grow else item.base_main < item.hypo_main
++        )
++        if _raw_factor(item, is_grow) <= 0.0 or wrong_side:
++            item.final_main = item.hypo_main
++            frozen.append(True)
++        else:
++            item.final_main = item.base_main
++            frozen.append(False)
++    return frozen
++
++
++def _compute_free_space(
++    line: list[_FlexItem],
++    frozen: list[bool],
++    target_space: float,
++) -> tuple[float, float]:
++    used = 0.0
++    for item, is_frozen in zip(line, frozen, strict=True):
++        used += item.outer_main_margin + (item.final_main if is_frozen else item.base_main)
++    return target_space - used, used
++
++
++def _distribute_and_freeze(
++    line: list[_FlexItem],
++    frozen: list[bool],
++    unfrozen: list[int],
++    is_grow: bool,
++    remaining: float,
++    weight_sum: float,
++) -> bool:
++    total_violation = 0.0
++    violations: list[tuple[int, float]] = []
++    for idx in unfrozen:
++        item = line[idx]
++        unclamped = item.base_main + remaining * (_scaled_factor(item, is_grow) / weight_sum)
++        clamped = clamp_dimension(unclamped, item.main_min, item.main_max)
++        item.final_main = clamped
++        diff = clamped - unclamped
++        violations.append((idx, diff))
++        total_violation += diff
++    if abs(total_violation) <= _FLEX_EPS:
++        return True
++    froze_any = False
++    for idx, diff in violations:
++        if (total_violation > 0.0 and diff > _FLEX_EPS) or (
++            total_violation < 0.0 and diff < -_FLEX_EPS
++        ):
++            frozen[idx] = True
++            froze_any = True
++    return not froze_any
++
++
++def _scaled_remaining(
++    line: list[_FlexItem],
++    frozen: list[bool],
++    unfrozen: list[int],
++    target_space: float,
++    initial_free: float,
++    is_grow: bool,
++) -> float:
++    remaining, _ = _compute_free_space(line, frozen, target_space)
++    raw_sum = 0.0
++    for idx in unfrozen:
++        raw_sum += _raw_factor(line[idx], is_grow)
++    if raw_sum < 1.0:
++        scaled = initial_free * raw_sum
++        if abs(scaled) < abs(remaining):
++            return scaled
++    return remaining
++
++
++def _freeze_at_clamped_base(
++    line: list[_FlexItem],
++    frozen: list[bool],
++    unfrozen: list[int],
++) -> None:
++    for idx in unfrozen:
++        item = line[idx]
++        item.final_main = clamp_dimension(item.base_main, item.main_min, item.main_max)
++        frozen[idx] = True
++
++
++def _unfrozen_indices(frozen: list[bool]) -> list[int]:
++    return [idx for idx, is_frozen in enumerate(frozen) if not is_frozen]
++
++
++def _weight_sum(line: list[_FlexItem], unfrozen: list[int], is_grow: bool) -> float:
++    total = 0.0
++    for idx in unfrozen:
++        total += _scaled_factor(line[idx], is_grow)
++    return total
++
++
++def _resolve_line_flex(
++    line: list[_FlexItem],
++    container_main: float | None,
++    main_gap: float,
++) -> None:
++    if container_main is None:
++        return
++    target_space = container_main - main_gap * max(0, len(line) - 1)
++    hypo_sum = sum(item.outer_hypo_main for item in line)
++    is_grow = hypo_sum < target_space
++    frozen = _init_frozen(line, is_grow)
++    initial_free, _ = _compute_free_space(line, frozen, target_space)
++
++    while True:
++        unfrozen = _unfrozen_indices(frozen)
++        if not unfrozen:
++            return
++        remaining = _scaled_remaining(line, frozen, unfrozen, target_space, initial_free, is_grow)
++        total_weight = _weight_sum(line, unfrozen, is_grow)
++        if total_weight <= 0.0 or abs(remaining) <= _FLEX_EPS:
++            _freeze_at_clamped_base(line, frozen, unfrozen)
++            return
++        if _distribute_and_freeze(line, frozen, unfrozen, is_grow, remaining, total_weight):
++            return
++
++
++def _justify_offsets(mode: str, free: float, count: int) -> tuple[float, float]:
++    if mode == "flex-end":
++        return free, 0.0
++    if mode == "center":
++        return free / 2.0, 0.0
++    if mode == "space-between" and count > 1:
++        return 0.0, free / (count - 1)
++    if mode == "space-around" and count > 0:
++        slot = free / count
++        return slot / 2.0, slot
++    return 0.0, 0.0
++
++
++def _compute_main_positions(line: list[_FlexItem], ctx: _FlexContext) -> list[float]:
++    items_total = sum(item.final_main + item.outer_main_margin for item in line)
++    gaps_total = ctx.main_gap * max(0, len(line) - 1)
++    free = (
++        max(0.0, ctx.container_main - items_total - gaps_total)
++        if ctx.container_main is not None
++        else 0.0
++    )
++    start_offset, extra_gap = _justify_offsets(ctx.justify_content, free, len(line))
++    cursor = ctx.main_start + start_offset
++    positions: list[float] = []
++    for item in line:
++        positions.append(cursor)
++        cursor += item.outer_main_margin + item.final_main + ctx.main_gap + extra_gap
++    return positions
++
++
++def _stretched_cross(item: _FlexItem, line_cross: float) -> float:
++    available = max(0.0, line_cross - item.outer_cross_margin)
++    return clamp_dimension(available, item.cross_min, item.cross_max)
++
++
++def _materialize_item_box(
++    item: _FlexItem,
++    ctx: _FlexContext,
++    origin_main: float,
++    origin_cross: float,
++    forced_cross: float | None,
++    layout_child: ChildLayoutFn,
++) -> LayoutBox:
++    target_x = (origin_main if ctx.is_row else origin_cross) + item.style.margin_left
++    target_y = (origin_cross if ctx.is_row else origin_main) + item.style.margin_top
++    if item.probe_box is not None:
++        probe_main = item.probe_box.width if ctx.is_row else item.probe_box.height
++        probe_cross = item.probe_box.height if ctx.is_row else item.probe_box.width
++        main_ok = abs(probe_main - item.final_main) <= _EPS
++        cross_ok = forced_cross is None or abs(probe_cross - forced_cross) <= _EPS
++        if main_ok and cross_ok:
++            return item.probe_box.shifted(target_x - item.probe_box.x, target_y - item.probe_box.y)
++    constraint = _make_item_constraint(
++        ctx, origin_main, origin_cross, item.final_main, forced_cross
++    )
++    return layout_child(item.node, constraint)
++
++
++def _layout_line_items(
++    line: list[_FlexItem],
++    main_positions: list[float],
++    line_cross_start: float,
++    preset_cross: float | None,
++    ctx: _FlexContext,
++    layout_child: ChildLayoutFn,
++) -> float:
++    can_stretch = ctx.align_items == "stretch"
++    for item, origin_main in zip(line, main_positions, strict=True):
++        if item.css_cross is not None:
++            forced_cross: float | None = clamp_dimension(
++                item.css_cross, item.cross_min, item.cross_max
++            )
++        elif can_stretch and preset_cross is not None:
++            forced_cross = _stretched_cross(item, preset_cross)
++        else:
++            forced_cross = None
++        box = _materialize_item_box(
++            item, ctx, origin_main, line_cross_start, forced_cross, layout_child
++        )
++        item.box = box
++        item.cross_size = box.height if ctx.is_row else box.width
++    measured_cross = max((item.outer_cross_size for item in line), default=0.0)
++    return preset_cross if preset_cross is not None else measured_cross
++
++
++def _align_item_offset(mode: str, line_cross: float, outer_cross: float) -> float:
++    if mode == "flex-end":
++        return line_cross - outer_cross
++    if mode == "center":
++        return (line_cross - outer_cross) / 2.0
++    return 0.0
++
++
++def _finalize_line_items(
++    line: list[_FlexItem],
++    main_positions: list[float],
++    line_cross_start: float,
++    line_cross_size: float,
++    ctx: _FlexContext,
++    layout_child: ChildLayoutFn,
++) -> list[LayoutBox]:
++    boxes: list[LayoutBox] = []
++    for item, origin_main in zip(line, main_positions, strict=True):
++        box = item.box
++        if box is None:
++            continue
++        if ctx.align_items == "stretch" and item.css_cross is None:
++            target_cross = _stretched_cross(item, line_cross_size)
++            if abs(target_cross - item.cross_size) > _EPS:
++                constraint = _make_item_constraint(
++                    ctx, origin_main, line_cross_start, item.final_main, target_cross
++                )
++                box = layout_child(item.node, constraint)
++                item.cross_size = target_cross
++        offset = _align_item_offset(ctx.align_items, line_cross_size, item.outer_cross_size)
++        if abs(offset) > _FLEX_EPS:
++            box = box.shifted(0.0, offset) if ctx.is_row else box.shifted(offset, 0.0)
++        item.box = box
++        boxes.append(box)
++    return boxes
++
++
++def _resolve_container_height(
++    style: ComputedStyle,
++    definite_h: float | None,
++    is_row: bool,
++    total_cross: float,
++    max_line_main: float,
++    has_text_only: bool,
++) -> float:
++    if definite_h is not None:
++        return definite_h
++    if has_text_only:
++        content_h = style.font_size
++    else:
++        content_h = total_cross if is_row else max_line_main
++    total_h = content_h + style.padding_top + style.padding_bottom
++    return clamp_dimension(total_h, style.min_height, style.max_height)
++
+ 
+ def layout_flex_container(
+     node: Node,
+@@ -20,9 +549,65 @@ def layout_flex_container(
+     get_style: StyleLookupFn,
+     layout_child: ChildLayoutFn,
+ ) -> LayoutBox:
+-    """Lay out a display:flex container and its flex items.
++    """Lay out a display:flex container and its flex items per W3C Flexbox Level 1."""
++    box_x = constraint.origin_x + style.margin_left
++    box_y = constraint.origin_y + style.margin_top
++    box_w = _resolve_box_width(style, constraint)
++    inner_w = max(0.0, box_w - style.padding_left - style.padding_right)
++    definite_h = _resolve_definite_height(style, constraint)
++    inner_h = (
++        max(0.0, definite_h - style.padding_top - style.padding_bottom)
++        if definite_h is not None
++        else None
++    )
++    ctx = _build_context(style, constraint, box_x, box_y, inner_w, inner_h)
++
++    items: list[_FlexItem] = []
++    for child in node.children:
++        child_style = get_style(child)
++        if child_style.display == "none":
++            continue
++        items.append(_create_flex_item(child, child_style, ctx, layout_child))
++
++    lines = _split_into_lines(items, ctx, style.flex_wrap == "wrap")
++    single_definite_cross = ctx.container_cross if len(lines) == 1 else None
++    child_boxes: list[LayoutBox] = []
++    line_cross_cursor = ctx.cross_start
++    max_line_main = 0.0
++
++    for line_idx, line in enumerate(lines):
++        if line_idx > 0:
++            line_cross_cursor += ctx.cross_gap
++        _resolve_line_flex(line, ctx.container_main, ctx.main_gap)
++        main_positions = _compute_main_positions(line, ctx)
++        line_main_extent = sum(item.final_main + item.outer_main_margin for item in line)
++        line_main_extent += ctx.main_gap * max(0, len(line) - 1)
++        max_line_main = max(max_line_main, line_main_extent)
++        line_cross_size = _layout_line_items(
++            line, main_positions, line_cross_cursor, single_definite_cross, ctx, layout_child
++        )
++        child_boxes.extend(
++            _finalize_line_items(
++                line, main_positions, line_cross_cursor, line_cross_size, ctx, layout_child
++            )
++        )
++        line_cross_cursor += line_cross_size
+ 
+-    Baseline stub: falls back to normal block stacking without flex sizing or alignment.
+-    """
+-    _ = get_style
+-    return layout_block_box(node, style, constraint, layout_child)
++    total_cross = max(0.0, line_cross_cursor - ctx.cross_start)
++    box_h = _resolve_container_height(
++        style,
++        definite_h,
++        ctx.is_row,
++        total_cross,
++        max_line_main,
++        has_text_only=(not items and bool(node.text.strip())),
++    )
++    return LayoutBox(
++        node=node,
++        style=style,
++        x=box_x,
++        y=box_y,
++        width=box_w,
++        height=box_h,
++        children=child_boxes,
++    )
+diff --git a/minilayout/selector.py b/minilayout/selector.py
+index 6569d71..c4df26a 100644
+--- a/minilayout/selector.py
++++ b/minilayout/selector.py
+@@ -1,33 +1,125 @@
+-"""CSS selector matching and specificity calculation (baseline stub)."""
++"""CSS selector matching and W3C Selectors Level 4 specificity calculation."""
+ 
+ from __future__ import annotations
+ 
++import re
++from dataclasses import dataclass
++
+ from minilayout.dom import Node
+ 
+ Specificity = tuple[int, int, int]
+ 
++_COMBINATOR_SPLIT_RE = re.compile(r"(\s*>\s*|\s+)")
++_SIMPLE_TOKEN_RE = re.compile(r"([#.][A-Za-z0-9_-]+|\*|[A-Za-z][A-Za-z0-9_-]*)")
+ 
+-def compute_specificity(selector: str) -> Specificity:
+-    """Compute CSS specificity tuple (id_count, class_count, tag_count).
+ 
+-    Baseline stub: ignores #id, .class, compound selectors, and combinators.
+-    """
+-    _ = selector
+-    return (0, 0, 1)
++@dataclass(frozen=True)
++class _CompoundSelector:
++    """Parsed simple selectors forming one compound selector unit."""
+ 
++    tag: str | None
++    ids: tuple[str, ...]
++    classes: tuple[str, ...]
++
++
++@dataclass(frozen=True)
++class _SelectorPart:
++    """Compound selector paired with the combinator linking to its left ancestor."""
++
++    compound: _CompoundSelector
++    combinator: str | None
++
++
++def _parse_compound(token: str) -> _CompoundSelector | None:
++    if not token:
++        return None
++    tag: str | None = None
++    ids: list[str] = []
++    classes: list[str] = []
++    cursor = 0
++    for match in _SIMPLE_TOKEN_RE.finditer(token):
++        if match.start() != cursor:
++            return None
++        piece = match.group(0)
++        cursor = match.end()
++        if piece == "*":
++            continue
++        if piece.startswith("#"):
++            ids.append(piece[1:])
++        elif piece.startswith("."):
++            classes.append(piece[1:])
++        else:
++            tag = piece.lower()
++    if cursor != len(token):
++        return None
++    return _CompoundSelector(tag=tag, ids=tuple(ids), classes=tuple(classes))
++
++
++def _parse_selector(selector: str) -> tuple[_SelectorPart, ...]:
++    raw = selector.strip()
++    if not raw:
++        return ()
++    tokens = _COMBINATOR_SPLIT_RE.split(raw)
++    parts: list[_SelectorPart] = []
++    pending_comb: str | None = None
++    for idx, token in enumerate(tokens):
++        if idx % 2 == 1:
++            pending_comb = ">" if ">" in token else " "
++            continue
++        compound = _parse_compound(token)
++        if compound is None:
++            return ()
++        parts.append(_SelectorPart(compound=compound, combinator=pending_comb))
++        pending_comb = None
++    if pending_comb is not None:
++        return ()
++    return tuple(parts)
++
++
++def _matches_compound(node: Node, compound: _CompoundSelector) -> bool:
++    if compound.tag is not None and node.tag.lower() != compound.tag:
++        return False
++    if any(node.node_id != req_id for req_id in compound.ids):
++        return False
++    return all(cls in node.classes for cls in compound.classes)
+ 
+-def matches_selector(node: Node, selector: str) -> bool:
+-    """Return True if node matches selector.
+ 
+-    Baseline stub: only matches a single simple #id, .class, or tag selector.
+-    """
+-    token = selector.strip()
+-    if not token or " " in token or ">" in token:
++def _match_from(node: Node, parts: tuple[_SelectorPart, ...], idx: int) -> bool:
++    part = parts[idx]
++    if not _matches_compound(node, part.compound):
+         return False
+-    if token == "*":
++    if idx == 0:
+         return True
+-    if token.startswith("#"):
+-        return node.node_id == token[1:]
+-    if token.startswith("."):
+-        return token[1:] in node.classes
+-    return node.tag == token.lower()
++    ancestor = node.parent
++    if ancestor is None:
++        return False
++    if part.combinator == ">":
++        return _match_from(ancestor, parts, idx - 1)
++    while ancestor is not None:
++        if _match_from(ancestor, parts, idx - 1):
++            return True
++        ancestor = ancestor.parent
++    return False
++
++
++def compute_specificity(selector: str) -> Specificity:
++    """Compute CSS specificity tuple (id_count, class_count, tag_count)."""
++    parts = _parse_selector(selector)
++    id_count = 0
++    class_count = 0
++    tag_count = 0
++    for part in parts:
++        comp = part.compound
++        id_count += len(comp.ids)
++        class_count += len(comp.classes)
++        if comp.tag is not None:
++            tag_count += 1
++    return (id_count, class_count, tag_count)
++
++
++def matches_selector(node: Node, selector: str) -> bool:
++    """Return True if node matches selector across compound and combinator steps."""
++    parts = _parse_selector(selector)
++    if not parts:
++        return False
++    return _match_from(node, parts, len(parts) - 1)

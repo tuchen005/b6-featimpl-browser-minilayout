@@ -1,0 +1,57 @@
+{
+  "target": "model_trials/model_patch.diff",
+  "passed": true,
+  "score": 1.0,
+  "rubric_passed": 16,
+  "rubric_total": 16,
+  "blocking_violations_count": 0,
+  "blocking_violations": [],
+  "metrics": {
+    "baseline_tests_passed": 10,
+    "baseline_tests_failed": 0,
+    "feature_tests_passed": 14,
+    "feature_tests_failed": 0,
+    "total_tests_passed": 24,
+    "total_tests": 24,
+    "relayout_total_nodes": 57,
+    "relayout_nodes_visited": 4,
+    "relayout_visited_pct": 7.02,
+    "relayout_clean_subtree_visits": 0,
+    "relayout_reused_subtrees": 9,
+    "relayout_max_geo_err_px": 0.0,
+    "max_cyclomatic_complexity": 9,
+    "max_cc_function": "minilayout/flex_layout.py:_split_into_lines",
+    "modified_files": [
+      "minilayout/cascade.py",
+      "minilayout/dirty_tree.py",
+      "minilayout/flex_layout.py",
+      "minilayout/selector.py"
+    ],
+    "mutants": {
+      "mutant_1_flex_shrink_no_min_clamp_rejected": true,
+      "mutant_2_dirty_relayout_full_traverse_rejected": true
+    }
+  },
+  "checks": {
+    "CQ-01": true,
+    "CQ-02": true,
+    "CQ-03": true,
+    "CQ-04": true,
+    "TQ-01": true,
+    "TQ-02": true,
+    "TQ-03": true,
+    "TQ-04": true,
+    "MS-01": true,
+    "MS-02": true,
+    "MS-03": true,
+    "MS-04": true,
+    "CS-01": true,
+    "CS-02": true,
+    "CS-03": true,
+    "CS-04": true
+  },
+  "pytest_summary": "============================= 24 passed in 0.08s ==============================",
+  "ruff_summary": "All checks passed!",
+  "model_id": "gemini-pro (blind isolated trial)",
+  "trial_timestamp_utc": "2026-12-29T14:05:02Z"
+}
